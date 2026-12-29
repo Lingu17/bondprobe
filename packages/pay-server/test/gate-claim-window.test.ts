@@ -1,9 +1,10 @@
 // A gated request must finish inside one in-progress claim. Past IN_PROGRESS_TTL_MS the same payment is
 // reclaimed as a new payment, so the handler would run a second time for one payment.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from '@x402/core/http';
 import { ledgerClaim, memoryX402Ledger, IN_PROGRESS_TTL_MS } from '@bondprobe/pay-server/x402';
 import { createPaymentGate, SOLANA_MAINNET, USDC_MAINNET } from '@bondprobe/pay-server/gate';
-import { evmRecheckBudgetMs, rpcEvmChain } from '@bondprobe/pay-server/evm';
+import { BASE_MAINNET, createEvmPaymentGate, evmRecheckBudgetMs, rpcEvmChain } from '@bondprobe/pay-server/evm';
 import type { ChainReader } from '@bondprobe/pay-server/chain';
 
 describe('in-progress claim window', () => {
@@ -70,4 +71,51 @@ describe('Base gate: the on-chain decision stays inside one claim', () => {
     expect(calls.filter((m) => m === 'eth_getLogs').length).toBe(18);
     expect(calls.length).toBe(20);
   });
+});
+
+// End to end: the same PAYMENT-SIGNATURE is sent again 121 s after the first request, while the first one may still be running.
+// The facilitator here accepts a used nonce on /verify, so only the claim stops a second delivery.
+describe('Base gate: a retry past the window after a slow recheck', () => {
+  const tick = () => new Promise<void>((r) => setImmediate(r));
+  const until = async (done: () => boolean) => { for (let i = 0; i < 20_000 && !done(); i++) await tick(); expect(done()).toBe(true); };
+
+  async function retryAfterWindow(ms: { handler: number; settle: number; recheck: number }) {
+    vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const url = 'https://seller.example/x402/csv', payTo = `0x${'1'.repeat(40)}`, buyer = `0x${'2'.repeat(40)}`;
+      const sleep = (t: number) => new Promise<void>((r) => setTimeout(r, t));
+      let handlers = 0, settles = 0, checks = 0, claims = 0, used = false;
+      const inner = memoryX402Ledger();
+      const client = {
+        getSupported: async () => ({ kinds: [{ x402Version: 2, scheme: 'exact', network: BASE_MAINNET }], extensions: [], signers: {} }),
+        verify: async () => ({ isValid: true, payer: buyer }),
+        settle: async () => { if (++settles === 1) await sleep(ms.settle); used = true; return { success: true, transaction: '0xabc', network: BASE_MAINNET, payer: buyer }; },
+      };
+      const gate = createEvmPaymentGate({
+        network: BASE_MAINNET, payTo, priceUsd: 0.01, facilitators: [{ name: 'f', client }], now: () => Date.now(), resource: { description: 'csv' },
+        chain: { authorizationUsed: async () => { if (++checks === 1) await sleep(ms.recheck); return used; } },
+        ledger: { ...inner, claim: (k: string, n: number) => { claims++; return inner.claim(k, n); } },
+      } as unknown as Parameters<typeof createEvmPaymentGate>[0]);
+      const h = gate.withPayment(async () => { if (++handlers === 1) await sleep(ms.handler); return Response.json({ ok: true }); });
+      const accepted = decodePaymentRequiredHeader((await h(new Request(url))).headers.get('payment-required')!).accepts[0]!;
+      const authorization = { from: buyer, to: accepted.payTo, value: accepted.amount, validAfter: '0', validBefore: String(Date.now() / 1000 + 3600), nonce: `0x${'1'.repeat(64)}` };
+      const header = encodePaymentSignatureHeader({ x402Version: 2, resource: { url }, accepted, payload: { signature: `0x${'1'.repeat(130)}`, authorization } } as unknown as Parameters<typeof encodePaymentSignatureHeader>[0]);
+      const statuses: number[] = [];
+      const send = (i: number) => void h(new Request(url, { headers: { 'payment-signature': header } })).then((r) => { statuses[i] = r.status; });
+      const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) { await vi.advanceTimersByTimeAsync(1000); for (let j = 0; j < 5; j++) await tick(); } };
+      send(0); await until(() => handlers === 1);
+      await pass(121);
+      send(1); await until(() => claims === 2);
+      await pass(300); await until(() => statuses[0] !== undefined && statuses[1] !== undefined);
+      return { handlers, settles, first: statuses[0], retry: statuses[1] };
+    } finally { vi.useRealTimers(); }
+  }
+
+  it('a slow recheck alone does not deliver twice', async () => {
+    expect(await retryAfterWindow({ handler: 1_000, settle: 1_000, recheck: 167_000 })).toEqual({ handlers: 1, settles: 1, first: 200, retry: 409 });
+  }, 60_000);
+
+  it('time spent in the handler and in settle counts against the recheck', async () => {
+    expect(await retryAfterWindow({ handler: 39_000, settle: 40_000, recheck: 167_000 })).toEqual({ handlers: 1, settles: 1, first: 200, retry: 409 });
+  }, 60_000);
 });

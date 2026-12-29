@@ -276,8 +276,8 @@ export function createEvmPaymentGate(c: EvmGateConfig): EvmPaymentGate {
    * authorization is reclaimed as a new payment and the handler runs again for one payment. Out of time counts as
    * "cannot tell", so the answer is reported as pending or kept as result-unknown, never as paid.
    */
-  async function usedOnChain(auth: Authorization, delays: number[]): Promise<boolean | null> {
-    const deadline = now() + evmRecheckBudgetMs(c.handlerTimeoutMs);
+  async function usedOnChain(auth: Authorization, delays: number[], budgetMs: number): Promise<boolean | null> {
+    const deadline = now() + budgetMs;
     let last: boolean | null = null;
     for (const wait of delays) {
       if (wait) await new Promise((r) => setTimeout(r, wait));
@@ -314,7 +314,10 @@ export function createEvmPaymentGate(c: EvmGateConfig): EvmPaymentGate {
       if (auth.to.toLowerCase() !== c.payTo.toLowerCase()) return refuse('recipient_mismatch', 'The authorization pays a different address.');
       if (BigInt(auth.value) !== BigInt(accepted.amount)) return refuse('amount_mismatch', 'The authorization amount differs from the price.');
       const key = await sha256Hex(`${c.network}|${auth.from.toLowerCase()}|${auth.nonce.toLowerCase()}`);
-      const claim = await ledger.claim(key, now());
+      const claimedAt = now();
+      const claim = await ledger.claim(key, claimedAt);
+      // Verify and settle spend the same claim (the facilitator client allows 90 s for each), so what is left is counted from the claim
+      const recheckLeft = () => Math.max(5_000, Math.min(evmRecheckBudgetMs(c.handlerTimeoutMs), claimedAt + IN_PROGRESS_TTL_MS - RECHECK_MARGIN_MS - now()));
       if (!claim.ok) return json(409, { error: 'payment_already_used', state: claim.state, message: claim.state === 'fulfilled' ? 'This payment has already been used.' : 'This payment is being processed.' });
       // Expiry is checked after the claim: a retry of a payment whose settlement result is unknown is decided on chain only (below),
       // so a buyer whose transfer landed before validBefore is not refused after it; a fresh expired authorization is released and refused.
@@ -391,12 +394,12 @@ export function createEvmPaymentGate(c: EvmGateConfig): EvmPaymentGate {
         try { s = await q.server.settlePayment(payload, accepted); } catch (e) { said = settleFailureReason(e) ?? undefined; }
         reported = s;
         if (s && s.success) {
-          const used = await usedOnChain(auth, [0, ...(c.confirmDelaysMs ?? [1000, 2000, 4000])]);
+          const used = await usedOnChain(auth, [0, ...(c.confirmDelaysMs ?? [1000, 2000, 4000])], recheckLeft());
           settlement = s;
           confirmation = used ? 'confirmed' : 'pending';
         } else {
           if (s && !s.success) said = s.errorReason ?? 'settle_failed';
-          const used = await paidOnChain(auth);
+          const used = await paidOnChain(auth, recheckLeft());
           if (used === true) {
             settlement = { success: true, transaction: s?.transaction ?? '', network: c.network as Network, payer: auth.from } as SettleResponse;
             confirmation = 'confirmed';
